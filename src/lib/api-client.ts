@@ -8,6 +8,8 @@ import { encryptStagedMail, INLINE_MAIL_BODY_THRESHOLD_BYTES, packMailAttachment
  */
 
 const API_BASE = '/api';
+const MAIL_SETUP_TIMEOUT_MS = 30_000;
+const MAIL_SUBMIT_TIMEOUT_MS = 120_000;
 
 /** The single source of truth for reading the session token client-side. */
 export function getAuthToken(): string | null {
@@ -99,7 +101,7 @@ export async function exchangeGoogleCode(code: string): Promise<GoogleAccount> {
 
 export async function getGoogleConnection(signal: AbortSignal): Promise<GoogleAccount | null> {
   const response = await apiFetch(`${API_BASE}/auth/google/tokens`, {
-    signal,
+    signal: AbortSignal.any([signal, AbortSignal.timeout(MAIL_SETUP_TIMEOUT_MS)]),
   });
   if (!response.ok) throw new Error('Could not check your Gmail connection');
   const { account } = await response.json();
@@ -174,6 +176,7 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
     const presignRes = await apiFetch(`${API_BASE}/uploads/presign`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: AbortSignal.timeout(MAIL_SETUP_TIMEOUT_MS),
       body: JSON.stringify({
         contentType: 'application/octet-stream',
         byteSize: packed.size,
@@ -182,6 +185,8 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
         recipientEmail: params.recipientEmail,
         resendVersion: params.resendVersion,
       }),
+    }).catch(() => {
+      throw new Error('Could not prepare the attachment upload. Check your connection and retry.');
     });
     if (!presignRes.ok) {
       const errBody = await presignRes.json().catch(() => null);
@@ -205,6 +210,8 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
       headers: { 'Content-Type': 'application/octet-stream' },
       body: packed,
       signal: AbortSignal.timeout(120_000),
+    }).catch(() => {
+      throw new Error('The attachment upload was interrupted. Check your connection and retry.');
     });
     if (!putRes.ok) {
       throw new Error(`Attachment upload failed (${putRes.status}). Please retry.`);
@@ -245,7 +252,7 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
   const accepted: SendEmailResult = {
     status: 'success', message: 'Email accepted by Gmail', recipient: params.recipientEmail,
   };
-  async function recoverAcceptance(networkFailure: boolean) {
+  async function recoverAcceptance(networkFailure: boolean, timedOut = false) {
     // The original POST can still finish after the browser loses its response.
     // Only query this attempt's outcome. Replaying the POST risks a duplicate.
     for (const wait of [0, 800, 1_600]) {
@@ -260,17 +267,21 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
         // A delivery may already have happened while this read was unavailable.
       }
     }
-    throw new EmailUnconfirmedError(networkFailure);
+    throw new EmailUnconfirmedError(networkFailure, timedOut
+      ? 'The send response timed out. Check the event’s delivery status and Gmail Sent before retrying.'
+      : undefined);
   }
 
   let response: Response;
+  const sendDeadline = AbortSignal.timeout(MAIL_SUBMIT_TIMEOUT_MS);
   try {
-    response = await apiFetch(`${API_BASE}/send-email-v2`, request);
+    response = await apiFetch(`${API_BASE}/send-email-v2`, { ...request, signal: sendDeadline });
   } catch {
-    return recoverAcceptance(true);
+    return recoverAcceptance(true, sendDeadline.aborted);
   }
 
   const data = await response.json().catch(() => null);
+  if (!data && sendDeadline.aborted) return recoverAcceptance(true, true);
   if (data?.status === 'unconfirmed') throw new EmailUnconfirmedError(false, data.detail);
   if (!data && (response.ok || response.status >= 500)) return recoverAcceptance(false);
 
@@ -313,6 +324,9 @@ export interface EventDesignResponse {
 export async function saveEventMailPreferences(eventId: string, mailPreferences: EmailSettings) {
   const response = await apiFetch(`${API_BASE}/events/${encodeURIComponent(eventId)}`, {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ mailPreferences }),
+    signal: AbortSignal.timeout(MAIL_SETUP_TIMEOUT_MS),
+  }).catch(() => {
+    throw new Error('Could not save the email settings. Check your connection and start the batch again.');
   });
   if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || 'Could not save this event’s email preferences.');
 }

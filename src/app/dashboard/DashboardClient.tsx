@@ -173,7 +173,10 @@ function DashboardContent() {
 
     try {
       const query = new URLSearchParams({ [byId ? 'eventId' : 'event']: key, includeRowData: 'true' });
-      const response = await apiFetch(`/api/dashboard?${query}`, { signal: controller.signal, cache: 'no-store' });
+      const response = await apiFetch(`/api/dashboard?${query}`, {
+        signal: AbortSignal.any([controller.signal, AbortSignal.timeout(30_000)]),
+        cache: 'no-store',
+      });
       if (controller.signal.aborted) return;
       if (response.status === 401) {
         logout();

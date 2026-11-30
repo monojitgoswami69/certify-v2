@@ -197,6 +197,7 @@ export function EmailSendButton() {
               <span>{etaLabel}</span>
             </div>
           )}
+          <p className="text-xs text-slate-600">Keep this tab open while sending. You can resume remaining emails from the event dashboard.</p>
         </div>
       )}
 
@@ -310,6 +311,9 @@ export function EmailSendButton() {
             <p className="text-sm text-amber-800">{unknownCount} unconfirmed · {inFlightCount} in flight.{' '}
               <Link href={`/dashboard?eventId=${eventId}`} className="font-semibold underline">Review delivery in the event dashboard</Link>
             </p>
+          )}
+          {unsentCount > 0 && unknownCount === 0 && inFlightCount === 0 && eventId && (
+            <Link href={`/dashboard?eventId=${eventId}`} className="text-sm font-semibold underline">Resume from the event dashboard</Link>
           )}
 
           {retryQueue.length > 0 && (

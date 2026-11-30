@@ -8,6 +8,8 @@ import type { EmailSettings } from '../types';
 
 const designImages = new WeakMap<IssuedEventDesign, Promise<HTMLImageElement>>();
 
+export class IssuedArtworkUnavailableError extends Error {}
+
 async function renderIssuedCertificate(
   design: IssuedEventDesign,
   fields: Record<string, string>,
@@ -24,14 +26,17 @@ async function renderIssuedCertificate(
   }
   let image = designImages.get(design);
   if (!image) {
-    image = decodeDesignImage(design).catch((error) => { designImages.delete(design); throw error; });
+    image = decodeDesignImage(design).catch((error) => {
+      designImages.delete(design);
+      throw new IssuedArtworkUnavailableError('Could not load the original certificate artwork. Check your connection and try again.', { cause: error });
+    });
     designImages.set(design, image);
   }
   const [templateImage, unavailable, { generateCertificate }] = await Promise.all([
     image, ensureFontsLoaded(samples.keys(), samples), import('./certificate-engine'),
   ]);
   if (unavailable.length) {
-    throw new Error(`Could not load the certificate font (${unavailable.join(', ')}). Try again when the font is available.`);
+    throw new IssuedArtworkUnavailableError(`Could not load the certificate font (${unavailable.join(', ')}). Try again when the font is available.`);
   }
   return generateCertificate({
     templateImage,

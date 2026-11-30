@@ -280,6 +280,7 @@ export function useEmailBatchRunner() {
 
       let nextSendAt = 0;
       const providerLimit = { error: null as EmailRateLimitError | null };
+      const dispatchStopped = () => abortRef.current || reconnectRef.current || Boolean(providerLimit.error);
       const sendWithRateLimit = async (params: Parameters<typeof sendEmailV2>[0]) => {
         while (!abortRef.current && !reconnectRef.current) {
           if (providerLimit.error) throw providerLimit.error;
@@ -305,12 +306,12 @@ export function useEmailBatchRunner() {
       const worker = async () => {
         let workerCanvas: HTMLCanvasElement | undefined;
 
-        while (recordIndex < records.length && !abortRef.current && !reconnectRef.current && !providerLimit.error) {
-          while (pauseRef.current && !abortRef.current && !reconnectRef.current) {
+        while (recordIndex < records.length && !dispatchStopped()) {
+          while (pauseRef.current && !dispatchStopped()) {
             await delay(100);
           }
 
-          if (abortRef.current || reconnectRef.current) return;
+          if (dispatchStopped()) return;
 
           const currentIndex = recordIndex++;
           if (currentIndex >= records.length) return;
@@ -458,6 +459,13 @@ export function useEmailBatchRunner() {
             flushProgress(displayName);
           } catch (err) {
             const errorMsg = err instanceof Error ? err.message : 'Failed to send';
+            if (err instanceof EmailRateLimitError && err.source === 'gmail') {
+              // Gmail explicitly rejected this request. Leave this row ready to resume.
+              deliveryRecordsRef.current.set(rowIndex, {
+                rowIndex, name: displayName, email, status: 'pending', error: errorMsg,
+              });
+              return;
+            }
             if (err instanceof IssuanceAccessRequiredError) {
               abortRef.current = true;
               setError(errorMsg);
@@ -541,6 +549,7 @@ export function useEmailBatchRunner() {
         totalElapsed: Date.now() - startTime,
       });
 
+      setLocalPaused(false);
       if (providerLimit.error) setError(providerLimit.error.message);
       setRetryQueue(errors.filter(({ rowIndex }) => deliveryRecordsRef.current.get(rowIndex)?.status === 'failed'));
 

@@ -8,8 +8,21 @@ export async function decodeDesignImage(design: Pick<IssuedEventDesign, 'imageDa
   const image = new Image();
   image.crossOrigin = 'anonymous';
   image.src = design.imageData;
-  await image.decode();
-  return image;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      image.decode(),
+      new Promise<never>((_, reject) => {
+        timeout = setTimeout(() => {
+          reject(new Error('The certificate artwork took too long to load. Check your connection and try again.'));
+          image.removeAttribute('src');
+        }, 45_000);
+      }),
+    ]);
+    return image;
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 export async function decodeArtworkBlob(blob: Blob): Promise<HTMLImageElement> {

@@ -12,7 +12,10 @@ const mail = {
   pdfBlob: new Blob(['%PDF-1.4']),
 };
 
-afterEach(() => vi.unstubAllGlobals());
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 describe('sendEmailV2', () => {
   it('recovers a lost response using the original attempt without submitting Gmail again', async () => {
@@ -38,5 +41,25 @@ describe('sendEmailV2', () => {
 
     await expect(sendEmailV2(mail)).rejects.toThrow(new EmailUnconfirmedError(false, detail));
     expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('ends an unresponsive submission and checks its status without resending', async () => {
+    const deadline = new AbortController();
+    vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(deadline.signal);
+    const fetch = vi.fn<typeof globalThis.fetch>()
+      .mockImplementationOnce(async (_path, init) => {
+        expect(init?.signal).toBe(deadline.signal);
+        deadline.abort(new DOMException('Timed out', 'TimeoutError'));
+        throw deadline.signal.reason;
+      })
+      .mockResolvedValueOnce(new Response(null, { status: 401 }));
+    vi.stubGlobal('fetch', fetch);
+
+    await expect(sendEmailV2(mail)).rejects.toMatchObject({
+      name: 'EmailUnconfirmedError',
+      networkFailure: true,
+      message: expect.stringContaining('timed out'),
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 });
