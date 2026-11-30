@@ -8,6 +8,7 @@ import { eventCertificatesWhere, findOwnedEvent } from '../../../lib/event-recor
 import { env } from '../../../lib/env';
 import { log, requestIdOf } from '../../../lib/logger';
 import { currentMailStatus } from '../../../lib/mail-delivery';
+import { legacyVerificationOrigin } from '../../../lib/verification-links';
 import type { PersistedMailStatus } from '../../../types';
 
 export const dynamic = 'force-dynamic';
@@ -24,6 +25,7 @@ export interface DashboardParticipant {
   mailStatus: PersistedMailStatus;
   mailVersion: string | null;
   mailUpdatedAt: string | null;
+  mailPriorAccepted: boolean;
   mailDetail: string | null;
 }
 
@@ -31,6 +33,7 @@ export interface DashboardEventSummary {
   eventName: string;
   label?: string | null;
   designLocked?: boolean;
+  verificationOrigin?: string;
   certificateCount: number;
   activeCount: number;
   revokedCount: number;
@@ -52,6 +55,32 @@ export interface DashboardStats {
   totalCertificates: number;
   activeCertificates: number;
   revokedCertificates: number;
+}
+
+function eventDetailResponse(event: DashboardEventSummary, participants: DashboardParticipant[]) {
+  const encoder = new TextEncoder();
+  let offset = 0;
+  // Vercel's buffered response limit can be exceeded by large private rosters.
+  // Serialize records in chunks while keeping the dashboard's JSON contract.
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(encoder.encode(`{"event":${JSON.stringify(event)},"participants":[`));
+    },
+    pull(controller) {
+      if (offset === participants.length) {
+        controller.enqueue(encoder.encode(']}'));
+        controller.close();
+        return;
+      }
+      const end = Math.min(offset + 64, participants.length);
+      const chunk = participants.slice(offset, end).map((row) => JSON.stringify(row)).join(',');
+      controller.enqueue(encoder.encode(offset ? `,${chunk}` : chunk));
+      offset = end;
+    },
+  });
+  return new Response(stream, {
+    headers: { 'Content-Type': 'application/json', 'Cache-Control': 'private, no-store' },
+  });
 }
 
 export async function GET(request: Request) {
@@ -89,6 +118,7 @@ export async function GET(request: Request) {
         mailStatus: currentMailStatus,
         mailVersion: certificates.mailAttemptId,
         mailUpdatedAt: certificates.mailUpdatedAt,
+        mailPriorAccepted: certificates.mailPriorAccepted,
         mailDetail: certificates.mailDetail,
         ...(includeRowData ? { rowData: certificates.rowData, renderFields: certificates.renderFields } : {}),
       };
@@ -130,6 +160,7 @@ export async function GET(request: Request) {
           mailStatus: r.mailStatus,
           mailVersion: r.mailVersion,
           mailUpdatedAt: r.mailUpdatedAt?.toISOString() ?? null,
+          mailPriorAccepted: r.mailPriorAccepted,
           mailDetail: r.mailDetail,
         };
       });
@@ -149,6 +180,7 @@ export async function GET(request: Request) {
         eventName: event.name,
         label: event.label,
         designLocked: event.designLocked,
+        verificationOrigin: event.verificationOrigin ?? legacyVerificationOrigin(request),
         certificateCount: rows.length,
         activeCount,
         revokedCount,
@@ -165,17 +197,7 @@ export async function GET(request: Request) {
         },
       };
 
-      return NextResponse.json(
-        {
-          event: eventSummary,
-          participants,
-        },
-        {
-          headers: {
-            'Cache-Control': 'no-store, max-age=0, must-revalidate',
-          },
-        }
-      );
+      return eventDetailResponse(eventSummary, participants);
     }
 
     // -------------------------------------------------------------

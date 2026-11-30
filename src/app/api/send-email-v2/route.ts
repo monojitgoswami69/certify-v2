@@ -71,10 +71,10 @@ function decryptStagedMail(data: Buffer, hexKey: string): Buffer {
   }
 }
 
-function retryLater(detail: string, seconds: number, source: 'account' | 'gmail') {
+function retryLater(detail: string, seconds: number | null, source: 'account' | 'gmail') {
   return NextResponse.json({ status: 'rate_limited', detail, source }, {
     status: 429,
-    headers: { 'Retry-After': String(seconds) },
+    headers: seconds === null ? undefined : { 'Retry-After': String(seconds) },
   });
 }
 
@@ -353,26 +353,40 @@ export async function POST(request: Request) {
       }
       return NextResponse.json({ status: 'success', message: 'Email accepted by Gmail', recipient: recipientEmail });
     }
-    await finish('failed', `Gmail rejected the submission (HTTP ${gmailRes.status}).`);
     if (gmailRes.status === 429) {
+      await finish('pending', 'Gmail paused sending because the mailbox reached a sending limit.');
       const header = gmailRes.headers.get('retry-after');
       const seconds = header && /^\d+$/.test(header) ? Number(header)
         : header ? Math.ceil((Date.parse(header) - Date.now()) / 1000) : NaN;
       return retryLater('Google has rate-limited this Gmail account.', seconds > 0 ? seconds : 60, 'gmail');
     }
-    if (gmailRes.status === 401) return reconnectRequired(user.email);
+    if (gmailRes.status === 401) {
+      await finish('pending', 'Gmail authorization is required to continue.');
+      return reconnectRequired(user.email);
+    }
     if (gmailRes.status === 403) {
       const data = await gmailRes.json().catch(() => null);
       const reasons: string[] = Array.isArray(data?.error?.errors)
         ? data.error.errors.map((item: { reason?: string }) => item?.reason)
         : [];
       if (reasons.includes('rateLimitExceeded') || reasons.includes('userRateLimitExceeded')) {
+        await finish('pending', 'Gmail paused sending because the mailbox reached a rate limit.');
         return retryLater('Google has rate-limited this Gmail account.', 60, 'gmail');
       }
-      if (reasons.includes('insufficientPermissions')) return reconnectRequired(user.email);
+      if (reasons.includes('dailyLimitExceeded')) {
+        const detail = 'WeCertify reached its Gmail API quota. Contact your administrator before resuming.';
+        await finish('pending', detail);
+        return retryLater(detail, null, 'gmail');
+      }
+      if (reasons.includes('insufficientPermissions')) {
+        await finish('pending', 'Gmail authorization is required to continue.');
+        return reconnectRequired(user.email);
+      }
+      await finish('failed', 'Gmail denied this submission (HTTP 403).');
       return NextResponse.json({ detail: 'Gmail denied this send. Check your Google account and Workspace settings.' }, { status: 403 });
     }
 
+    await finish('failed', `Gmail rejected the submission (HTTP ${gmailRes.status}).`);
     log.warn('email', 'Gmail rejected a send request', {
       requestId: requestIdOf(request), userId: user.userId, status: gmailRes.status,
     });

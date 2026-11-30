@@ -63,6 +63,7 @@ export const certificates = pgTable(
     mailAttemptId: uuid('mail_attempt_id'),
     mailUpdatedAt: timestamp('mail_updated_at', { withTimezone: true }),
     mailGmailId: text('mail_gmail_id'),
+    mailPriorAccepted: boolean('mail_prior_accepted').notNull().default(false),
     mailDetail: text('mail_detail'),
     // Aggregate verification counters (opt-in per event; see events.track_scans).
     scanCount: integer('scan_count').notNull().default(0),

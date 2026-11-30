@@ -24,6 +24,7 @@ jobs:
           npm run db:check
           npm run db:generate
           git diff --exit-code -- drizzle
+          test -z "$(git ls-files --others --exclude-standard -- drizzle)"
 
       - name: Lint (typegen + tsc)
         run: npm run lint
@@ -39,3 +40,6 @@ jobs:
         env:
           # next/font fetches font files at build time.
           NEXT_TELEMETRY_DISABLED: 1
+
+      - name: Exercise the production build with disposable Postgres and Gmail fixtures
+        run: npm run test:e2e:local

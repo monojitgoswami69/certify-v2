@@ -302,9 +302,10 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
       };
     }
     if (response.status === 429 && data?.status === 'rate_limited') {
-      const seconds = Number(response.headers.get('Retry-After')) || 1;
+      const seconds = Number(response.headers.get('Retry-After'));
       const source = data.source === 'account' ? 'account' : 'gmail';
-      throw new EmailRateLimitError(`${data.detail} Try again in ${seconds} seconds.`, seconds, source);
+      const detail = seconds > 0 ? `${data.detail} Try again in ${seconds} seconds.` : data.detail;
+      throw new EmailRateLimitError(detail, seconds > 0 ? seconds : 1, source);
     }
     throw new Error(data?.detail || 'Failed to send email');
   }
@@ -335,7 +336,11 @@ export async function reviewCertificateMail(id: string, version: string | null, 
   const response = await apiFetch(`${API_BASE}/certificates/${encodeURIComponent(id)}/mail`, {
     method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ version, found }),
   });
-  if (!response.ok) throw new Error((await response.json().catch(() => ({}))).detail || 'Could not save this delivery review.');
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || (data.status !== 'accepted' && data.status !== 'pending')) {
+    throw new Error(data.detail || 'Could not save this delivery review.');
+  }
+  return data.status as 'accepted' | 'pending';
 }
 
 export async function fetchEventDesign(eventId: string, signal?: AbortSignal): Promise<EventDesignResponse> {

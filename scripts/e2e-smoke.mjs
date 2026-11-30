@@ -4,14 +4,16 @@
  * ambiguous-name rejection + logout revocation, then cleans up.
  * Run: node scripts/e2e-smoke.mjs [port]
  */
-import { createHash, randomUUID } from 'node:crypto';
+import { createCipheriv, createHash, randomBytes, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = join(__dirname, '..');
-try {
+const ISOLATED = Boolean(process.env.WECERTIFY_FIXTURE_SQL_URL) &&
+  process.env.DATABASE_URL?.includes('@wecertify-fixture.example.test/');
+if (!ISOLATED) try {
   const env = readFileSync(join(root, '.env'), 'utf8');
   for (const line of env.split('\n')) {
     const m = line.match(/^\s*([A-Z0-9_]+)\s*=\s*(.*)\s*$/);
@@ -20,7 +22,7 @@ try {
 } catch {}
 
 const PORT = process.argv[2] || '3005';
-const BASE = `http://localhost:${PORT}`;
+const BASE = `http://${ISOLATED ? '127.0.0.1' : 'localhost'}:${PORT}`;
 
 const { neon } = await import('@neondatabase/serverless');
 const sql = neon(process.env.DATABASE_URL);
@@ -226,6 +228,8 @@ try {
   const ddCookie = await dCookie.json().catch(() => ({}));
   check('cookie session authenticates (no bearer header)', dCookie.status === 200 && ddCookie.event?.eventId === EVENT_ID,
     `status=${dCookie.status}`);
+  check('dashboard export receives the same verification origin as the issued design',
+    ddCookie.event?.verificationOrigin === newOrigin);
   const rCookie = await register(
     { eventName: EVENT, certificates: [{ recipientName: 'Cookie Auth Tester' }] },
     cookieAuth
@@ -428,6 +432,89 @@ try {
   // 7d. Event settings: opt-in scan counting + validity window (events API)
   const eventForSettings = { id: EVENT_ID };
   const bobId = r1.data.ids[1];
+  if (ISOLATED) {
+    // The local harness intercepts every Gmail call and blocks external network requests.
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', Buffer.from(process.env.GMAIL_TOKEN_ENCRYPTION_KEY, 'hex'), iv);
+    cipher.setAAD(Buffer.from(`${user.id}:${TEST_EMAIL}:access`));
+    const encrypted = Buffer.concat([cipher.update('local-e2e-access-token'), cipher.final()]);
+    const token = ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), encrypted.toString('base64url')].join('.');
+    await sql`INSERT INTO google_credentials (user_id, email, access_token, expiry_date, scope)
+      VALUES (${user.id}, ${TEST_EMAIL}, ${token}, ${Date.now() + 3600_000}, 'https://www.googleapis.com/auth/gmail.send')`;
+    await sql`UPDATE platform_access SET mails_per_second = 10, mails_per_minute = 100 WHERE email = ${TEST_EMAIL}`;
+
+    const mailPath = `${BASE}/api/certificates/${bobId}/mail`;
+    const send = (attemptId, subject, resendVersion) => {
+      const form = new FormData();
+      form.set('certificate_id', bobId);
+      form.set('recipient_email', 'bob@example.com');
+      form.set('attempt_id', attemptId);
+      form.set('email_subject', subject);
+      form.set('pdf', new Blob(['%PDF-1.4 fixture']), 'certificate.pdf');
+      if (resendVersion) form.set('resend_version', resendVersion);
+      return fetch(`${BASE}/api/send-email-v2`, {
+        method: 'POST', headers: { Authorization: auth.Authorization, 'X-Certify-Request': '1' },
+        body: form,
+      });
+    };
+    const review = (version, found = false) => fetch(mailPath, {
+      method: 'PATCH', headers: auth, body: JSON.stringify({ version, found }),
+    });
+    const acceptance = async (attempt) => (await (await fetch(`${mailPath}?attempt=${attempt}`, { headers: auth })).json()).accepted;
+    const lostSubject = 'E2E lost Gmail response';
+    const firstAttempt = randomUUID();
+    const lost = await send(firstAttempt, lostSubject);
+    check('lost Gmail response blocks repeated first-send until reviewed', lost.status === 502 &&
+      (await send(randomUUID(), 'Retry too early')).status === 409);
+    check('a reviewed first send can return to pending', (await (await review(firstAttempt)).json()).status === 'pending');
+    const quota = await send(randomUUID(), 'E2E project quota');
+    const [blockedByQuota] = await sql`SELECT mail_status FROM certificates WHERE id = ${bobId}`;
+    check('Gmail project quota pauses delivery without turning an unsent recipient into a failure',
+      quota.status === 429 && !quota.headers.has('Retry-After') && (await quota.json()).source === 'gmail' &&
+      blockedByQuota?.mail_status === 'pending');
+
+    const attempts = [randomUUID(), randomUUID()];
+    const overlapping = await Promise.all(attempts.map((attempt) => send(attempt, 'E2E submit once')));
+    const winningIndex = overlapping.findIndex(({ status }) => status === 200);
+    const acceptedAttempt = attempts[winningIndex];
+    check('overlapping send attempts yield one acceptance and one conflict',
+      overlapping.map(({ status }) => status).sort().join(',') === '200,409');
+    check('only the exact winning attempt is confirmed', Boolean(acceptedAttempt) &&
+      await acceptance(acceptedAttempt) && !await acceptance(attempts[1 - winningIndex]));
+
+    const resendAttempt = randomUUID();
+    const lostResend = await send(resendAttempt, lostSubject, acceptedAttempt);
+    const deliveryView = await (await fetch(`${BASE}/api/dashboard?eventId=${EVENT_ID}`, { headers: auth })).json();
+    check('an uncertain explicit resend retains prior acceptance for review', lostResend.status === 502 &&
+      !await acceptance(resendAttempt) && deliveryView.participants?.some((row) =>
+        row.id === bobId && row.mailStatus === 'unknown' && row.mailPriorAccepted));
+    check('reviewing an uncertain resend cannot clear an earlier acceptance',
+      (await (await review(resendAttempt)).json()).status === 'accepted' &&
+      (await send(randomUUID(), 'Bulk resume must skip')).status === 409);
+    check('stale review cannot reopen a reconciled resend', (await review(resendAttempt)).status === 409);
+
+    const interrupted = randomUUID();
+    await sql`UPDATE certificates SET mail_status='sending', mail_attempt_id=${interrupted},
+      mail_updated_at=NULL, mail_prior_accepted=true WHERE id=${bobId}`;
+    check('an interrupted legacy claim without a timestamp can be reviewed',
+      (await (await review(interrupted)).json()).status === 'accepted');
+
+    const [largeEvent] = await sql`INSERT INTO events (user_id, name)
+      VALUES (${user.id}, 'Large roster stream fixture') RETURNING id`;
+    await sql`INSERT INTO certificates (user_id,event_id,token_hash,recipient_name,recipient_email,render_fields,row_data)
+      SELECT ${user.id}, ${largeEvent.id}, ${largeEvent.id} || ':' || n, 'Member ' || n, 'member' || n || '@example.test',
+        jsonb_build_object('Name', 'Member ' || n), jsonb_build_object('Details', repeat('x', 800))
+      FROM generate_series(1,4000) AS n`;
+    const largeRoster = await fetch(`${BASE}/api/dashboard?includeRowData=true&eventId=${largeEvent.id}`, { headers: auth });
+    const largeJson = await largeRoster.text();
+    const largePayload = JSON.parse(largeJson);
+    check('large private rosters stream above the buffered response limit',
+      largeRoster.ok && !largeRoster.headers.has('Content-Length') && Buffer.byteLength(largeJson) > 4_500_000 &&
+      largeRoster.headers.get('Cache-Control')?.includes('no-store') && largePayload.participants?.length === 4000 &&
+      largePayload.participants.every((row) => row.rowData.Details.length === 800) &&
+      new Set(largePayload.participants.map((row) => row.id)).size === 4000);
+    await sql`DELETE FROM events WHERE id=${largeEvent.id}`;
+  }
   const patchSettings = async (body) => {
     const res = await fetch(`${BASE}/api/events/${eventForSettings.id}`, {
       method: 'PATCH', headers: auth, body: JSON.stringify(body),

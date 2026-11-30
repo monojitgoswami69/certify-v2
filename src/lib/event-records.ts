@@ -8,6 +8,7 @@ export async function findOwnedEvent(userId: string, selector: { id?: string; na
   const [event] = await db.select({
     id: events.id, name: events.name, label: events.label, createdAt: events.createdAt,
     trackScans: events.trackScans, validThrough: events.validThrough,
+    verificationOrigin: sql<string | null>`${events.issuedDesign}->>'verificationOrigin'`,
     designLocked: sql<boolean>`${events.issuedDesign} IS NOT NULL`,
   }).from(events).where(and(
     eq(events.userId, userId),

@@ -34,6 +34,7 @@ import { WeCertifyHeader } from '../../components/account/WeCertifyHeader';
 import { IssuerWorkspace } from '../../components/account/IssuerWorkspace';
 import { apiFetch, fetchEventDesign } from '../../lib/api-client';
 import { emailIssuedCertificate, renderIssuedPdf } from '../../lib/issued-certificate';
+import { buildVerifyUrlFor } from '../../lib/verification-links';
 import { EventRecipients } from './EventRecipients';
 import { EventMailQueue, mailStatusLabels } from './EventMailQueue';
 import type { DashboardEventSummary, DashboardParticipant } from '../api/dashboard/route';
@@ -347,7 +348,6 @@ function DashboardContent() {
       'Verification URL',
     ];
 
-    const origin = typeof window !== 'undefined' ? window.location.origin : '';
     const rows = participants.map((cert, idx) => {
       return [
         (idx + 1).toString(),
@@ -357,7 +357,7 @@ function DashboardContent() {
         csvCell(cert.status.toUpperCase()),
         csvCell(cert.issuedAt),
         csvCell(cert.templateName || ''),
-        csvCell(`${origin}/verify/${cert.id}`),
+        csvCell(buildVerifyUrlFor(cert.id, detailedEventSummary.verificationOrigin)),
       ];
     });
 

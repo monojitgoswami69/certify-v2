@@ -166,12 +166,14 @@ export function EventMailQueue({ eventId, senderEmail, participants, onChange }:
   async function review(row: DashboardParticipant, found: boolean) {
     if (reviewing || running) return;
     const prompt = found ? `Confirm you found this certificate email for ${row.recipientEmail} in Gmail Sent.`
+      : row.mailPriorAccepted ? `Confirm you could not find this resend for ${row.recipientEmail} in Gmail Sent. The previous acceptance will be kept.`
       : `Confirm you checked Gmail Sent for ${row.recipientEmail} and are comfortable making this certificate eligible to send.`;
     if (!window.confirm(prompt)) return;
     setReviewing(row.id);
     try {
-      await reviewCertificateMail(row.id, row.mailVersion, found);
-      setNotice(found ? 'Recorded as confirmed in Gmail Sent.' : 'Recipient returned to Pending.');
+      const status = await reviewCertificateMail(row.id, row.mailVersion, found);
+      setNotice(found ? 'Recorded as confirmed in Gmail Sent.'
+        : status === 'accepted' ? 'Previous Gmail acceptance retained.' : 'Email is now ready to send.');
     } catch (error) {
       setNotice(error instanceof Error ? error.message : 'Could not save the review.');
     } finally {
@@ -223,7 +225,7 @@ export function EventMailQueue({ eventId, senderEmail, participants, onChange }:
             <div className="flex gap-3 text-xs font-semibold">
               {designResponse && <a className="underline" href={gmailReviewUrl(row)} target="_blank" rel="noreferrer">Search Sent</a>}
               <button type="button" disabled={running || Boolean(reviewing)} onClick={() => void review(row, true)} className="underline disabled:opacity-50">Found in Sent</button>
-              <button type="button" disabled={running || Boolean(reviewing)} onClick={() => void review(row, false)} className="underline disabled:opacity-50">Allow send</button>
+              <button type="button" disabled={running || Boolean(reviewing)} onClick={() => void review(row, false)} className="underline disabled:opacity-50">{row.mailPriorAccepted ? 'Keep previous acceptance' : 'Allow send'}</button>
             </div>
           </li>)}
         </ul>

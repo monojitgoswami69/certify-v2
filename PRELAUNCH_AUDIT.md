@@ -1,5 +1,17 @@
 # Certify pre-launch audit
 
+## 1 December 2026 follow-up
+
+The earlier smoke suite exercised registration, public verification, permissions, and storage setup. It did not submit mail through the real route with a database and a simulated provider response. CI also stopped at build and unit tests. Its Node.js 20.9 pin fell outside the installed Vitest engine range.
+
+CI now uses Node.js 24 and runs `npm run test:e2e:local` after the production build. The test command applies the Drizzle journal to disposable PostgreSQL and replaces Gmail with a local fixture. It checks overlapping submissions, an interrupted first send, quota rejection, an interrupted resend after acceptance, and stale review attempts. The send tests exercise the same database writes and API route used by the application.
+
+- An uncertain resend now retains the preceding Gmail acceptance. The issuer can clear the uncertain resend without adding the original recipient back to the bulk queue. Apply migration `0011_preserve_previous_mail_acceptance` before deploying the new code. The migration preserves earlier acceptance on old interrupted rows when a recorded Gmail message ID supplies evidence.
+- The dashboard CSV uses the same saved verification origin as the issued QR. A deployment alias or a visit from another approved domain used to change the exported URL.
+- A synthetic event with 4,000 recipients produced a 4,532,051-byte dashboard response. The dashboard now streams large and small rosters as JSON. The smoke test checks a complete private roster above the buffered limit. Filtering still loads the whole roster in the browser, so pagination remains a separate performance improvement. The hosting behavior of the streaming change, live R2 and OAuth, and device-specific canvas performance still need release coverage. [Vercel Functions response limit](https://vercel.com/docs/functions/limitations#request-body-size)
+
+## 25 November 2026 review
+
 Reviewed commit `7ac9415` on 25 November 2026. The review covered sign-in, permissions, Gmail, Studio, registration, exports, public verification, private data, database provisioning and recovery, CI, hosting limits, and operational behavior. The findings below distinguish behavior observed in a disposable local environment from production conditions that still need confirmation.
 
 ## Release blockers

@@ -6,7 +6,7 @@ import { db } from './db';
 
 // Longer than both the Gmail timeout and the usual route lifetime. An expired
 // claim is reviewable and never becomes eligible for another automatic send.
-const expiredClaim = sql`${certificates.mailUpdatedAt} < now() - interval '2 minutes'`;
+const expiredClaim = sql`(${certificates.mailUpdatedAt} is null or ${certificates.mailUpdatedAt} < now() - interval '2 minutes')`;
 export const currentMailStatus = sql<PersistedMailStatus>`case
   when ${certificates.mailStatus} = 'sending' and (${expiredClaim}) then 'unknown'
   else ${certificates.mailStatus} end`;
@@ -40,7 +40,10 @@ export function canClaimMail(target: { status: PersistedMailStatus; version: str
 
 export async function claimMail(userId: string, id: string, email: string, resendVersion?: string, attempt: string = randomUUID()) {
   const [result] = await db.update(certificates)
-    .set({ mailStatus: 'sending', mailAttemptId: attempt, mailUpdatedAt: sql`now()`, mailDetail: null })
+    .set({
+      mailStatus: 'sending', mailAttemptId: attempt, mailUpdatedAt: sql`now()`,
+      mailPriorAccepted: Boolean(resendVersion), mailDetail: null,
+    })
     .where(and(mailTarget(userId, id, email), sql`${certificates.mailAttemptId} is distinct from ${attempt}::uuid`, resendVersion
       ? and(eq(certificates.mailStatus, 'accepted'), eq(certificates.mailAttemptId, resendVersion))
       : inArray(certificates.mailStatus, ['pending', 'failed'])))
@@ -54,10 +57,12 @@ export async function finishMail(userId: string, id: string, attempt: string,
   // Failed or blocked resends retain the earlier acceptance.
   // A later explicit resend must use a fresh dashboard read and confirmation.
   const preserveAcceptance = previousAcceptedVersion && (status === 'pending' || status === 'failed');
+  const unresolvedResend = Boolean(previousAcceptedVersion) && status === 'unknown';
   const [result] = await db.update(certificates).set({
     mailStatus: preserveAcceptance ? 'accepted' : status,
     mailUpdatedAt: sql`now()`, mailDetail: detail,
-    ...(preserveAcceptance ? {} : { mailGmailId: gmailId }),
+    mailPriorAccepted: unresolvedResend,
+    ...(preserveAcceptance || unresolvedResend ? {} : { mailGmailId: gmailId }),
   }).where(and(eq(certificates.id, id), eq(certificates.userId, userId),
     eq(certificates.mailStatus, 'sending'), eq(certificates.mailAttemptId, attempt)))
     .returning({ id: certificates.id });
@@ -66,11 +71,17 @@ export async function finishMail(userId: string, id: string, attempt: string,
 
 export async function reconcileMail(userId: string, id: string, version: string | null, found: boolean) {
   const [result] = await db.update(certificates).set({
-    mailStatus: found ? 'accepted' : 'pending', mailUpdatedAt: sql`now()`, mailAttemptId: randomUUID(),
-    mailDetail: found ? 'Issuer confirmed the message in Gmail Sent.' : 'Issuer checked Gmail Sent and reopened this recipient.',
+    mailStatus: found ? 'accepted' : sql`case when ${certificates.mailPriorAccepted} then 'accepted' else 'pending' end`,
+    mailUpdatedAt: sql`now()`, mailAttemptId: randomUUID(),
+    mailDetail: found ? 'Issuer confirmed the message in Gmail Sent.'
+      : sql`case when ${certificates.mailPriorAccepted}
+          then 'The resend was not found in Gmail Sent. The previous acceptance was retained.'
+          else 'Issuer checked Gmail Sent and reopened this recipient.' end`,
+    mailPriorAccepted: false,
+    ...(!found ? { mailGmailId: sql`case when ${certificates.mailPriorAccepted} then ${certificates.mailGmailId} else null end` } : {}),
   }).where(and(activeCertificate(userId, id),
     version ? eq(certificates.mailAttemptId, version) : sql`${certificates.mailAttemptId} is null`,
     or(eq(certificates.mailStatus, 'unknown'), and(eq(certificates.mailStatus, 'sending'), expiredClaim)),
-  )).returning({ id: certificates.id });
-  return Boolean(result);
+  )).returning({ status: certificates.mailStatus });
+  return result?.status ?? null;
 }

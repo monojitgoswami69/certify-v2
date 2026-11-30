@@ -33,10 +33,11 @@ export async function PATCH(request: Request, { params }: { params: Promise<{ id
     return NextResponse.json({ detail: 'Review this certificate in Gmail Sent first.' }, { status: 400 });
   }
   try {
-    if (!await reconcileMail(user.userId, id, body.version, body.found)) {
+    const status = await reconcileMail(user.userId, id, body.version, body.found);
+    if (!status) {
       return NextResponse.json({ detail: 'The delivery changed or is unavailable. Refresh the event to check its status.' }, { status: 409 });
     }
-    return NextResponse.json({ success: true });
+    return NextResponse.json({ success: true, status });
   } catch (error) {
     log.error('email', 'Could not save email review', { requestId: requestIdOf(request), userId: user.userId }, error);
     return NextResponse.json({ detail: 'Could not save this delivery review.' }, { status: 500 });
