@@ -15,18 +15,26 @@ async function renderIssuedCertificate(
   formats: Pick<EmailSettings, 'attachJpg' | 'attachPng' | 'attachPdf'>,
 ) {
   const layout = design.layoutConfig;
+  const samples = new Map<string, string>();
+  for (const box of layout.boxes) {
+    const value = box.kind === 'static' ? box.staticText : Object.hasOwn(fields, box.field) ? fields[box.field] : '';
+    if (box.fontFamily && value?.trim()) {
+      samples.set(box.fontFamily, (samples.get(box.fontFamily) ?? '') + value);
+    }
+  }
   let image = designImages.get(design);
   if (!image) {
     image = decodeDesignImage(design).catch((error) => { designImages.delete(design); throw error; });
     designImages.set(design, image);
   }
-  const fonts = new Set(layout.boxes.map((box) => box.fontFamily).filter(Boolean));
-  if (layout.defaultFont) fonts.add(layout.defaultFont);
-  await ensureFontsLoaded(fonts);
-
-  const { generateCertificate } = await import('./certificate-engine');
+  const [templateImage, unavailable, { generateCertificate }] = await Promise.all([
+    image, ensureFontsLoaded(samples.keys(), samples), import('./certificate-engine'),
+  ]);
+  if (unavailable.length) {
+    throw new Error(`Could not load the certificate font (${unavailable.join(', ')}). Try again when the font is available.`);
+  }
   return generateCertificate({
-    templateImage: await image,
+    templateImage,
     boxes: layout.boxes,
     row: fields,
     frozenFields: true,
@@ -61,6 +69,13 @@ export async function renderIssuedPreview(
   return pngBlob;
 }
 
+export function issuedMailFormats(preferences?: EmailSettings | null) {
+  const attachPng = Boolean(preferences?.attachPng);
+  // Older events could have JPG as their only email attachment.
+  const attachPdf = !preferences || preferences.attachPdf || (Boolean(preferences.attachJpg) && !attachPng);
+  return { attachPdf, attachPng, attachJpg: false };
+}
+
 export async function prepareIssuedEmail(
   design: IssuedEventDesign,
   fields: Record<string, string>,
@@ -69,8 +84,8 @@ export async function prepareIssuedEmail(
   preferences?: EmailSettings | null,
   row?: Record<string, string> | null,
 ) {
-  const settings = preferences ?? { attachPdf: true, attachJpg: false };
-  if (!settings.attachJpg && !settings.attachPdf && !settings.attachPng) {
+  const settings = issuedMailFormats(preferences);
+  if (!settings.attachPdf && !settings.attachPng) {
     throw new Error('This event’s email preferences need at least one attachment format.');
   }
   const cert = await renderIssuedCertificate(design, fields, recipient, settings);

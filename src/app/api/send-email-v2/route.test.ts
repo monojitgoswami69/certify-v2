@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { POST } from './route';
 
-const { getToken, reserve, getTarget, claim, finish } = vi.hoisted(() => ({
-  getToken: vi.fn(), reserve: vi.fn(), getTarget: vi.fn(), claim: vi.fn(), finish: vi.fn(),
+const { getToken, reserve, getTarget, claim, finish, isAccepted } = vi.hoisted(() => ({
+  getToken: vi.fn(), reserve: vi.fn(), getTarget: vi.fn(), claim: vi.fn(), finish: vi.fn(), isAccepted: vi.fn(),
 }));
 
 vi.mock('../../../lib/accounts', () => ({
@@ -14,18 +14,19 @@ vi.mock('../../../lib/google-token-store', () => ({ getFreshAccessToken: getToke
 vi.mock('../../../lib/mail-quota', () => ({ reserveMailSlot: reserve }));
 vi.mock('../../../lib/mail-delivery', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../../lib/mail-delivery')>(),
-  getMailTarget: getTarget, claimMail: claim, finishMail: finish,
+  getMailTarget: getTarget, claimMail: claim, finishMail: finish, isMailAttemptAccepted: isAccepted,
 }));
 
 const certificateId = 'bcafdce6-9e71-42cd-a40f-1d2e0b2bd20b';
 const previousVersion = 'f1dba2a0-f2e9-453d-a133-a9c62251d0dc';
 const recipient = 'recipient@example.test';
 
-function send(options: { recipient?: string; version?: string; certificateId?: string } = {}) {
+function send(options: { recipient?: string; version?: string; certificateId?: string; attemptId?: string } = {}) {
   const form = new FormData();
   form.set('certificate_id', options.certificateId ?? certificateId);
   form.set('recipient_email', options.recipient ?? recipient);
   if (options.version) form.set('resend_version', options.version);
+  if (options.attemptId) form.set('attempt_id', options.attemptId);
   form.set('sender_email', 'forged@example.test');
   form.set('email_subject', 'Certificate');
   form.set('pdf', new Blob(['%PDF-1.4 test attachment']), 'certificate.pdf');
@@ -44,6 +45,7 @@ describe('certificate email sender and quota', () => {
     getTarget.mockResolvedValue({ status: 'pending', version: null, email: recipient });
     claim.mockResolvedValue('attempt');
     finish.mockResolvedValue(true);
+    isAccepted.mockResolvedValue(false);
   });
   afterEach(() => vi.unstubAllGlobals());
 
@@ -86,12 +88,29 @@ describe('certificate email sender and quota', () => {
     expect(finish).toHaveBeenCalledWith('test-user', certificateId, 'attempt', 'failed', expect.stringContaining('400'), undefined, undefined);
   });
 
-  it('reports an uncertain result if Gmail accepted but the outcome could not be stored', async () => {
+  it('retries saving acceptance without resubmitting the email to Gmail', async () => {
     finish.mockRejectedValueOnce(new Error('database unavailable'));
+    const gmail = vi.fn().mockResolvedValue(Response.json({ id: 'test-message' }));
+    vi.stubGlobal('fetch', gmail);
+    expect((await send()).status).toBe(200);
+    expect(finish).toHaveBeenCalledTimes(2);
+    expect(gmail).toHaveBeenCalledTimes(1);
+  });
+
+  it('recovers acceptance when the database saved it but lost its response', async () => {
+    finish.mockRejectedValueOnce(new Error('database response lost')).mockResolvedValueOnce(false);
+    isAccepted.mockResolvedValueOnce(true);
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ id: 'test-message' })));
+    expect((await send()).status).toBe(200);
+    expect(isAccepted).toHaveBeenCalledWith('test-user', certificateId, 'attempt');
+  });
+
+  it('reports Gmail acceptance separately if it could not be persisted', async () => {
+    finish.mockRejectedValueOnce(new Error('database unavailable')).mockRejectedValueOnce(new Error('still unavailable'));
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ id: 'test-message' })));
     const response = await send();
     expect(response.status).toBe(502);
-    expect(await response.json()).toMatchObject({ status: 'unconfirmed' });
+    expect(await response.json()).toMatchObject({ status: 'unconfirmed', detail: expect.stringContaining('Gmail accepted') });
   });
 
   it('uses the database retry interval without calling Gmail when over quota', async () => {
@@ -157,7 +176,15 @@ describe('certificate email sender and quota', () => {
     expect(claim).not.toHaveBeenCalled();
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ id: 'new-message' })));
     expect((await send({ version: previousVersion })).status).toBe(200);
-    expect(claim).toHaveBeenCalledWith('test-user', certificateId, recipient, previousVersion);
+    expect(claim).toHaveBeenCalledWith('test-user', certificateId, recipient, previousVersion, undefined);
+  });
+
+  it('correlates a browser attempt without reusing the accepted resend version', async () => {
+    expect((await send({ version: previousVersion, attemptId: previousVersion.toUpperCase() })).status).toBe(400);
+    expect(claim).not.toHaveBeenCalled();
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(Response.json({ id: 'test-message' })));
+    expect((await send({ attemptId: previousVersion })).status).toBe(200);
+    expect(claim).toHaveBeenCalledWith('test-user', certificateId, recipient, undefined, previousVersion);
   });
 
   it('loads oversized attachments via user-owned R2 staged_key and always deletes the staged blob', async () => {

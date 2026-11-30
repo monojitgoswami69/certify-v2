@@ -45,17 +45,29 @@ export function loadGoogleFont(family: string): boolean {
       const link = document.createElement('link');
       link.rel = 'stylesheet';
       link.setAttribute('data-font', family);
-      link.href = `${GOOGLE_FONTS_CSS_URL}?family=${encodeURIComponent(family)}:wght@400;500;600;700&display=swap`;
+      // Certificate text uses regular weight. Requesting unsupported weights
+      // rejects the entire stylesheet for many single-weight display fonts.
+      link.href = `${GOOGLE_FONTS_CSS_URL}?family=${encodeURIComponent(family)}&display=swap`;
       fontStylesheets.set(family, new Promise((resolve) => {
-        const settled = () => {
+        const cleanup = () => {
           clearTimeout(timer);
           link.removeEventListener('load', settled);
-          link.removeEventListener('error', settled);
+          link.removeEventListener('error', failed);
+        };
+        const settled = () => {
+          cleanup();
           resolve();
         };
-        const timer = setTimeout(settled, 4_000);
+        const failed = () => {
+          cleanup();
+          link.remove();
+          requestedFonts.delete(family);
+          fontStylesheets.delete(family);
+          resolve();
+        };
+        const timer = setTimeout(failed, 4_000);
         link.addEventListener('load', settled);
-        link.addEventListener('error', settled);
+        link.addEventListener('error', failed);
       }));
       document.head.appendChild(link);
     }
@@ -70,7 +82,7 @@ export function loadGoogleFont(family: string): boolean {
  * FontFaceSet before rendering. MUST be awaited prior to canvas drawing to
  * guarantee certificates render with the correct webfont (not a fallback).
  */
-export async function ensureFontsLoaded(fonts: Iterable<string>): Promise<string[]> {
+export async function ensureFontsLoaded(fonts: Iterable<string>, samples?: ReadonlyMap<string, string>): Promise<string[]> {
   if (typeof document === 'undefined' || !('fonts' in document)) return [];
 
   const families = Array.from(new Set(fonts)).filter(Boolean);
@@ -85,10 +97,10 @@ export async function ensureFontsLoaded(fonts: Iterable<string>): Promise<string
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
         const fonts = await Promise.race([
-          document.fonts.load(`400 16px "${name}"`),
+          document.fonts.load(`400 16px "${name}"`, samples?.get(family)),
           new Promise<FontFace[]>((resolve) => { timer = setTimeout(() => resolve([]), 4_000); }),
         ]);
-        return fonts.length || !fontStylesheets.has(family) ? null : family;
+        return fonts.length ? null : family;
       } catch {
         return family;
       } finally {

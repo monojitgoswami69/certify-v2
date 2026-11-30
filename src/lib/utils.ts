@@ -207,13 +207,14 @@ export function generateFullDeliveryReportCsv(
 
 export function downloadFullDeliveryReport(
   records: EmailDeliveryRecord[],
-  eventName?: string
+  eventName?: string,
+  report: 'all' | 'issues' = 'all',
 ): void {
   const csvContent = generateFullDeliveryReportCsv(records, eventName);
   const blob = new Blob(['\uFEFF' + csvContent], { type: 'text/csv;charset=utf-8;' });
   const dateStr = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
   const safeEvent = eventName ? `${sanitizeFilename(eventName)}_` : '';
-  const filename = `delivery_report_${safeEvent}${dateStr}.csv`;
+  const filename = `delivery_${report === 'issues' ? 'issues' : 'report'}_${safeEvent}${dateStr}.csv`;
   downloadBlob(blob, filename);
 }
 

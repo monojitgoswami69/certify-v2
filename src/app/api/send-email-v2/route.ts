@@ -8,7 +8,7 @@ import { requireIssuer, issuanceRequiredResponse } from '../../../lib/issuer-aut
 import { getFreshAccessToken, gmailConfigured } from '../../../lib/google-token-store';
 import { reserveMailSlot } from '../../../lib/mail-quota';
 import { log, requestIdOf } from '../../../lib/logger';
-import { canClaimMail, claimMail, finishMail, getMailTarget } from '../../../lib/mail-delivery';
+import { canClaimMail, claimMail, finishMail, getMailTarget, isMailAttemptAccepted } from '../../../lib/mail-delivery';
 import { isValidCertificateId } from '../../../lib/verification';
 import type { PersistedMailStatus } from '../../../types';
 import { singleRecipientEmail } from '../../../lib/mail-preferences';
@@ -78,10 +78,10 @@ function retryLater(detail: string, seconds: number, source: 'account' | 'gmail'
   });
 }
 
-function unconfirmedEmail() {
+function unconfirmedEmail(detail = 'Gmail acceptance could not be confirmed. Check Gmail Sent before sending again.') {
   return NextResponse.json({
     status: 'unconfirmed',
-    detail: 'Gmail acceptance could not be confirmed. Check Gmail Sent before sending again.',
+    detail,
   }, { status: 502 });
 }
 
@@ -133,6 +133,7 @@ export async function POST(request: Request) {
   try {
     let certificateId: string;
     let resendVersion: string;
+    let attemptId: string;
     let recipientEmail: string;
     let emailSubject: string;
     let emailBodyPlain: string;
@@ -148,6 +149,7 @@ export async function POST(request: Request) {
       const form = await payload.formData();
       certificateId = String(form.get('certificate_id') || '');
       resendVersion = String(form.get('resend_version') || '');
+      attemptId = String(form.get('attempt_id') || '');
       recipientEmail = String(form.get('recipient_email') || '');
       emailSubject = String(form.get('email_subject') || '');
       emailBodyPlain = String(form.get('email_body_plain') || '');
@@ -167,6 +169,7 @@ export async function POST(request: Request) {
       if (!body || typeof body !== 'object') throw new SyntaxError('Invalid email payload');
       certificateId = String(body.certificate_id || '');
       resendVersion = String(body.resend_version || '');
+      attemptId = String(body.attempt_id || '');
       recipientEmail = String(body.recipient_email || '');
       emailSubject = String(body.email_subject || '');
       emailBodyPlain = String(body.email_body_plain || '');
@@ -205,6 +208,9 @@ export async function POST(request: Request) {
     recipientEmail = recipientEmail.trim();
     if (!isValidCertificateId(certificateId) || (resendVersion && !isValidCertificateId(resendVersion))) {
       return NextResponse.json({ detail: 'A valid issued certificate ID is required.' }, { status: 400 });
+    }
+    if (attemptId && (!isValidCertificateId(attemptId) || attemptId.toLowerCase() === resendVersion.toLowerCase())) {
+      return NextResponse.json({ detail: 'Invalid send attempt ID.' }, { status: 400 });
     }
     if (!recipientEmail || (!stagedKey && attachments.length === 0)) {
       return NextResponse.json(
@@ -274,7 +280,7 @@ export async function POST(request: Request) {
     }
 
     const claimStartedAt = performance.now();
-    const attempt = await claimMail(user.userId, certificateId, recipientEmail, resend);
+    const attempt = await claimMail(user.userId, certificateId, recipientEmail, resend, attemptId || undefined);
     if (!attempt) return blockedDelivery((await getMailTarget(user.userId, certificateId, recipientEmail))?.status);
     const finish = (status: Exclude<PersistedMailStatus, 'sending'>, detail: string | null, gmailId?: string) =>
       finishMail(user.userId, certificateId, attempt, status, detail, gmailId, resend);
@@ -298,6 +304,8 @@ export async function POST(request: Request) {
       return NextResponse.json({ detail: 'The send expired before submission to Gmail.' }, { status: 503 });
     }
 
+    const providerStartedAt = performance.now();
+    const sendLog = { requestId: requestIdOf(request), userId: user.userId, attempt };
     let gmailRes: Response;
     try {
       gmailRes = await fetch(
@@ -310,21 +318,39 @@ export async function POST(request: Request) {
         }
       );
 
-    } catch {
-      log.warn('email', 'No response from Gmail after submission', { requestId: requestIdOf(request), userId: user.userId });
-      await finish('unknown', 'Gmail did not respond after submission.').catch(() => {});
+    } catch (error) {
+      const code = error instanceof Error && error.cause && (error.cause as { code?: unknown }).code;
+      log.warn('email', 'No response from Gmail after submission', {
+        ...sendLog, elapsedMs: Math.round(performance.now() - providerStartedAt),
+        transportCode: typeof code === 'string' && /^[A-Z0-9_]{1,40}$/.test(code) ? code : undefined,
+      }, error);
+      await finish('unknown', 'Gmail did not respond after submission.').catch((failure) => {
+        log.error('email', 'Could not record uncertain Gmail outcome', sendLog, failure);
+      });
       return unconfirmedEmail();
     }
     if (gmailRes.status >= 500 || gmailRes.status === 408) {
-      await finish('unknown', 'Gmail returned an uncertain response after submission.').catch(() => {});
+      log.warn('email', 'Gmail returned an uncertain response after submission', { ...sendLog, status: gmailRes.status });
+      await finish('unknown', `Gmail returned an uncertain response (HTTP ${gmailRes.status}).`).catch((error) => {
+        log.error('email', 'Could not record uncertain Gmail outcome', sendLog, error);
+      });
       return unconfirmedEmail();
     }
 
     if (gmailRes.ok) {
       const body = await gmailRes.json().catch(() => null);
       const gmailId = typeof body?.id === 'string' ? body.id.slice(0, 200) : undefined;
-      const saved = await finish('accepted', null, gmailId).catch(() => false);
-      if (!saved) return unconfirmedEmail();
+      const saveAcceptance = () => finish('accepted', null, gmailId);
+      const saved = await saveAcceptance().catch(async (error) => {
+        log.warn('email', 'Retrying record of Gmail acceptance', sendLog, error);
+        return saveAcceptance().catch((retryError) => {
+          log.error('email', 'Could not record Gmail acceptance', sendLog, retryError);
+          return false;
+        });
+      });
+      if (!saved && !await isMailAttemptAccepted(user.userId, certificateId, attempt).catch(() => false)) {
+        return unconfirmedEmail('Gmail accepted this email, but WeCertify could not save the status. Check Gmail Sent and confirm it in the event before sending again.');
+      }
       return NextResponse.json({ status: 'success', message: 'Email accepted by Gmail', recipient: recipientEmail });
     }
     await finish('failed', `Gmail rejected the submission (HTTP ${gmailRes.status}).`);

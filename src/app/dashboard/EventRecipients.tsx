@@ -126,15 +126,22 @@ export function EventRecipients({ eventId, eventName, designLocked, participants
           design, freezeRenderFields(design.layoutConfig, rowData), { id: outcome.id, name: person, email: address },
           eventName, designResponse?.mailPreferences, rowData,
         );
-        setNotice({ text: result.status === 'success' ? 'Recipient added. Gmail accepted the email.' : `Recipient added. ${result.message}` });
+        setNotice({
+          text: result.status === 'success' ? 'Recipient added. Gmail accepted the email.' : `Recipient added. ${result.message}`,
+          error: result.status !== 'success',
+        });
       } else {
         setNotice({ text: 'Recipient added.' });
       }
     } catch (error) {
-      setNotice({ text: `${added ? 'Recipient added. ' : ''}${error instanceof Error ? error.message : 'Could not add the recipient.'}`, error: !added });
+      const detail = error instanceof Error ? error.message : 'Please try again.';
+      setNotice({ text: `${added ? 'Recipient added. Email needs attention.' : 'Could not add the recipient.'} ${detail}`, error: true });
     } finally {
-      if (added) await onChange();
-      setWorking(false);
+      try {
+        if (added) await onChange();
+      } finally {
+        setWorking(false);
+      }
     }
   }
 
@@ -215,8 +222,11 @@ export function EventRecipients({ eventId, eventName, designLocked, participants
     } catch (error) {
       throw new Error(`${added ? `Added ${added} before the request stopped. ` : ''}${error instanceof Error ? error.message : 'CSV issuance failed.'}`);
     } finally {
-      await onChange();
-      setWorking(false);
+      try {
+        await onChange();
+      } finally {
+        setWorking(false);
+      }
     }
   }
 

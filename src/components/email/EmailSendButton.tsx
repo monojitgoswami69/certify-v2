@@ -55,6 +55,8 @@ export function EmailSendButton() {
   const eventId = useAppStore((state) => state.registrationEventId);
   const unknownCount = allTrackedRecords.filter(({ status }) => status === 'unconfirmed').length;
   const inFlightCount = allTrackedRecords.filter(({ status }) => status === 'in_flight').length;
+  const failedCount = allTrackedRecords.filter(({ status }) => status === 'failed').length;
+  const hasDeliveryIssues = failedCount + unknownCount + inFlightCount > 0;
 
   const formatDuration = (ms: number): string => {
     const seconds = Math.floor(ms / 1000);
@@ -154,11 +156,11 @@ export function EmailSendButton() {
             </div>
             <div className="flex items-center justify-between text-xs text-slate-500">
               <span className="text-emerald-600 font-medium">
-                {emailProgress.sent.length} sent
+                {emailProgress.sent.length} accepted by Gmail
               </span>
-              {allTrackedRecords.some(({ status }) => status === 'failed') && (
+              {failedCount > 0 && (
                 <span className="text-red-600 font-medium">
-                  {allTrackedRecords.filter(({ status }) => status === 'failed').length} failed
+                  {failedCount} failed
                 </span>
               )}
             </div>
@@ -290,7 +292,7 @@ export function EmailSendButton() {
                 <span>Export Full CSV</span>
               </button>
 
-              {emailProgress.errors.length > 0 ? (
+              {hasDeliveryIssues && (
                 <button
                   onClick={handleDownloadErrorReport}
                   className="flex items-center justify-center gap-1.5 py-1.5 px-2.5 text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100 border border-red-200 rounded-lg transition-colors cursor-pointer"
@@ -299,17 +301,13 @@ export function EmailSendButton() {
                   <Download className="w-3.5 h-3.5 text-red-600" />
                   <span>Export Issues CSV</span>
                 </button>
-              ) : (
-                <div className="flex items-center justify-center text-[11px] text-emerald-600 font-medium">
-                  0 Failures
-                </div>
               )}
             </div>
           </div>
 
           {/* Retry Failed and/or Resume Unsent Options */}
           {(unknownCount > 0 || inFlightCount > 0) && eventId && (
-            <p className="text-sm text-amber-800">{unknownCount} unknown · {inFlightCount} in flight.{' '}
+            <p className="text-sm text-amber-800">{unknownCount} unconfirmed · {inFlightCount} in flight.{' '}
               <Link href={`/dashboard?eventId=${eventId}`} className="font-semibold underline">Review delivery in the event dashboard</Link>
             </p>
           )}

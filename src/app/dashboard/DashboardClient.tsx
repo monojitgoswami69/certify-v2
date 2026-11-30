@@ -45,6 +45,7 @@ function DashboardContent() {
   const legacyEventName = searchParams.get('event');
   const selectedEventKey = eventIdParam || legacyEventName;
   const logout = useAuthStore((state) => state.logout);
+  const senderEmail = useAuthStore((state) => state.user?.email);
   const canModerate = useAuthStore((state) => canManageAccess(state.user?.platformRole));
   const mainRef = useRef<HTMLElement>(null);
 
@@ -242,8 +243,11 @@ function DashboardContent() {
     } catch (error) {
       setCertificateNotice({ text: error instanceof Error ? error.message : 'The certificate action could not be completed.', error: true });
     } finally {
-      if (action === 'email') await fetchEventDetails(eventId);
-      setWorkingCertificate(null);
+      try {
+        if (action === 'email') await fetchEventDetails(eventId);
+      } finally {
+        setWorkingCertificate(null);
+      }
     }
   }
 
@@ -586,7 +590,7 @@ function DashboardContent() {
             )}
             {detailedEventSummary?.eventId && detailedEventSummary.designLocked && (
               <EventMailQueue key={detailedEventSummary.eventId} eventId={detailedEventSummary.eventId}
-                participants={participants} onChange={() => fetchEventDetails(detailedEventSummary.eventId!)} />
+                senderEmail={senderEmail} participants={participants} onChange={() => fetchEventDetails(detailedEventSummary.eventId!)} />
             )}
 
             {detailedEventSummary?.eventId && (

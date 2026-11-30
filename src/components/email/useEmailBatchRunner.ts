@@ -7,7 +7,6 @@ import { EmailDeliveryBlockedError, EmailRateLimitError, EmailUnconfirmedError, 
 import {
   replaceTemplateVariables,
   delay,
-  downloadErrorReport,
   downloadFullDeliveryReport,
   sanitizeFilename,
   validateEmailAddress,
@@ -647,7 +646,9 @@ export function useEmailBatchRunner() {
   };
 
   const handleDownloadErrorReport = () => {
-    downloadErrorReport(emailProgress.errors, 'email');
+    const issues = Array.from(deliveryRecordsRef.current.values())
+      .filter(({ status }) => status === 'failed' || status === 'unconfirmed' || status === 'in_flight');
+    downloadFullDeliveryReport(issues, eventName, 'issues');
   };
 
   const allTrackedRecords =

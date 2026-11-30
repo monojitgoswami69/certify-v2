@@ -132,8 +132,11 @@ export interface SendEmailV2Params {
 }
 
 export class EmailUnconfirmedError extends Error {
-  constructor(public readonly networkFailure = false) {
-    super('Gmail acceptance could not be confirmed. Check Gmail Sent before sending again.');
+  constructor(
+    public readonly networkFailure = false,
+    detail = 'Gmail acceptance could not be confirmed. Check Gmail Sent before sending again.',
+  ) {
+    super(detail);
     this.name = 'EmailUnconfirmedError';
   }
 }
@@ -157,6 +160,7 @@ export interface SendEmailResult {
  * Vercel's 4.5 MB request payload ceiling.
  */
 export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailResult> {
+  const attemptId = crypto.randomUUID();
   const attachmentItems: Array<{ slot: MailAttachmentSlot; blob: Blob }> = [];
   if (params.pngBlob && params.pngBlob.size > 0) attachmentItems.push({ slot: 'png', blob: params.pngBlob });
   if (params.pdfBlob && params.pdfBlob.size > 0) attachmentItems.push({ slot: 'pdf', blob: params.pdfBlob });
@@ -164,7 +168,7 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
   const totalAttachmentBytes = attachmentItems.reduce((sum, item) => sum + item.blob.size, 0);
   const textBytes = new Blob([params.emailSubject, params.emailBodyPlain, params.emailBodyHtml]).size;
 
-  let response: Response;
+  let request: RequestInit;
   if (totalAttachmentBytes + textBytes > INLINE_MAIL_BODY_THRESHOLD_BYTES && attachmentItems.length > 0) {
     const { blob: packed, key: encryptionKey } = await encryptStagedMail(await packMailAttachments(attachmentItems));
     const presignRes = await apiFetch(`${API_BASE}/uploads/presign`, {
@@ -206,28 +210,26 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
       throw new Error(`Attachment upload failed (${putRes.status}). Please retry.`);
     }
 
-    try {
-      response = await apiFetch(`${API_BASE}/send-email-v2`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          certificate_id: params.certificateId,
-          ...(params.resendVersion ? { resend_version: params.resendVersion } : {}),
-          recipient_email: params.recipientEmail,
-          email_subject: params.emailSubject,
-          email_body_plain: params.emailBodyPlain,
-          email_body_html: params.emailBodyHtml,
-          filename: params.filename,
-          staged_key: presign.key,
-          staged_encryption_key: encryptionKey,
-        }),
-      });
-    } catch {
-      throw new EmailUnconfirmedError(true);
-    }
+    request = {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        certificate_id: params.certificateId,
+        attempt_id: attemptId,
+        ...(params.resendVersion ? { resend_version: params.resendVersion } : {}),
+        recipient_email: params.recipientEmail,
+        email_subject: params.emailSubject,
+        email_body_plain: params.emailBodyPlain,
+        email_body_html: params.emailBodyHtml,
+        filename: params.filename,
+        staged_key: presign.key,
+        staged_encryption_key: encryptionKey,
+      }),
+    };
   } else {
     const form = new FormData();
     form.append('certificate_id', params.certificateId);
+    form.append('attempt_id', attemptId);
     if (params.resendVersion) form.append('resend_version', params.resendVersion);
     form.append('recipient_email', params.recipientEmail);
     form.append('email_subject', params.emailSubject);
@@ -237,17 +239,40 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
     if (params.pngBlob) form.append('png', params.pngBlob, `${params.filename}.png`);
     if (params.pdfBlob) form.append('pdf', params.pdfBlob, `${params.filename}.pdf`);
 
-    try {
-      response = await apiFetch(`${API_BASE}/send-email-v2`, { method: 'POST', body: form });
-    } catch {
-      throw new EmailUnconfirmedError(true);
+    request = { method: 'POST', body: form };
+  }
+
+  const accepted: SendEmailResult = {
+    status: 'success', message: 'Email accepted by Gmail', recipient: params.recipientEmail,
+  };
+  async function recoverAcceptance(networkFailure: boolean) {
+    // The original POST can still finish after the browser loses its response.
+    // Only query this attempt's outcome. Replaying the POST risks a duplicate.
+    for (const wait of [0, 800, 1_600]) {
+      if (wait) await new Promise((resolve) => setTimeout(resolve, wait));
+      try {
+        const result = await apiFetch(`${API_BASE}/certificates/${params.certificateId}/mail?attempt=${attemptId}`, {
+          cache: 'no-store', signal: AbortSignal.timeout(2_000),
+        });
+        if (result.ok && (await result.json()).accepted === true) return accepted;
+        if (result.status >= 400 && result.status < 500) break;
+      } catch {
+        // A delivery may already have happened while this read was unavailable.
+      }
     }
+    throw new EmailUnconfirmedError(networkFailure);
+  }
+
+  let response: Response;
+  try {
+    response = await apiFetch(`${API_BASE}/send-email-v2`, request);
+  } catch {
+    return recoverAcceptance(true);
   }
 
   const data = await response.json().catch(() => null);
-  if (data?.status === 'unconfirmed' || (!data && (response.ok || response.status >= 500))) {
-    throw new EmailUnconfirmedError();
-  }
+  if (data?.status === 'unconfirmed') throw new EmailUnconfirmedError(false, data.detail);
+  if (!data && (response.ok || response.status >= 500)) return recoverAcceptance(false);
 
   if (!response.ok) {
     if (response.status === 413) {
@@ -273,12 +298,8 @@ export async function sendEmailV2(params: SendEmailV2Params): Promise<SendEmailR
     throw new Error(data?.detail || 'Failed to send email');
   }
 
-  if (data?.status !== 'success') throw new EmailUnconfirmedError();
-  return {
-    status: 'success',
-    message: data.message || 'Email accepted by Gmail',
-    recipient: params.recipientEmail,
-  };
+  if (data?.status !== 'success') return recoverAcceptance(false);
+  return { ...accepted, message: data.message || accepted.message };
 }
 
 

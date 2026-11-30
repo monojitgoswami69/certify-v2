@@ -4,8 +4,6 @@ import { useState, useMemo, useEffect } from 'react';
 import { createPortal } from 'react-dom';
 import {
   X,
-  CheckCircle2,
-  AlertCircle,
   Clock,
   Download,
   Search,
@@ -18,6 +16,21 @@ import {
 } from 'lucide-react';
 import type { EmailDeliveryRecord, EmailDeliveryStatus } from '../../types';
 import { downloadFullDeliveryReport, downloadErrorReport } from '../../lib/utils';
+
+type DeliveryFilter = 'all' | Exclude<EmailDeliveryStatus, 'sending' | 'in_flight'>;
+
+const deliveryFilters: { id: DeliveryFilter; label: string; color: string }[] = [
+  { id: 'all', label: 'All', color: 'text-slate-900' },
+  { id: 'sent', label: 'Accepted by Gmail', color: 'text-emerald-700' },
+  { id: 'failed', label: 'Failed', color: 'text-red-700' },
+  { id: 'pending', label: 'Pending / in flight', color: 'text-slate-700' },
+  { id: 'unconfirmed', label: 'Unconfirmed', color: 'text-amber-700' },
+  { id: 'skipped', label: 'Skipped', color: 'text-slate-600' },
+];
+
+function filterForStatus(status: EmailDeliveryStatus): Exclude<DeliveryFilter, 'all'> {
+  return status === 'sending' || status === 'in_flight' ? 'pending' : status;
+}
 
 interface EmailDeliveryModalProps {
   isOpen: boolean;
@@ -38,7 +51,7 @@ export function EmailDeliveryModal({
 }: EmailDeliveryModalProps) {
   const [mounted, setMounted] = useState(false);
   const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'all' | EmailDeliveryStatus>('all');
+  const [statusFilter, setStatusFilter] = useState<DeliveryFilter>('all');
 
   useEffect(() => {
     setMounted(true);
@@ -54,40 +67,15 @@ export function EmailDeliveryModal({
   }, [isOpen, onClose]);
 
   const stats = useMemo(() => {
-    let sent = 0;
-    let failed = 0;
-    let pending = 0;
-    let sending = 0;
-    let skipped = 0;
-
-    for (const r of records) {
-      if (r.status === 'sent') sent++;
-      else if (r.status === 'failed') failed++;
-      else if (r.status === 'sending') sending++;
-      else if (r.status === 'skipped') skipped++;
-      else if (r.status === 'pending') pending++;
-    }
-
-    return {
-      total: records.length,
-      sent,
-      failed,
-      pending: pending + sending,
-      sending,
-      skipped,
-    };
+    const counts = { all: records.length, sent: 0, failed: 0, pending: 0, unconfirmed: 0, skipped: 0 };
+    for (const record of records) counts[filterForStatus(record.status)]++;
+    return counts;
   }, [records]);
 
   const filteredRecords = useMemo(() => {
     const q = search.trim().toLowerCase();
     return records.filter((r) => {
-      if (statusFilter !== 'all' && r.status !== statusFilter) {
-        if (statusFilter === 'pending' && (r.status === 'pending' || r.status === 'sending')) {
-          // match pending tab
-        } else {
-          return false;
-        }
-      }
+      if (statusFilter !== 'all' && filterForStatus(r.status) !== statusFilter) return false;
       if (!q) return true;
       return (
         r.name.toLowerCase().includes(q) ||
@@ -168,7 +156,7 @@ export function EmailDeliveryModal({
                 )}
               </div>
               <p className="text-xs text-slate-500">
-                Live audit trail of dispatched, failed, and pending certificate emails
+                Submission status for each certificate email
               </p>
             </div>
           </div>
@@ -182,39 +170,14 @@ export function EmailDeliveryModal({
           </button>
         </div>
 
-        {/* Metrics Overview Cards */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 p-4 sm:px-6 bg-slate-50 border-b border-slate-200">
-          <div className="p-3 bg-white border border-slate-200 rounded-xl shadow-xs">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider block mb-1">
-              Total Target
-            </span>
-            <span className="text-2xl font-bold text-slate-800 font-mono">{stats.total}</span>
-          </div>
-
-          <div className="p-3 bg-white border border-emerald-200 rounded-xl shadow-xs">
-            <span className="text-xs font-semibold text-emerald-600 uppercase tracking-wider flex items-center gap-1.5 mb-1">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              Delivered
-            </span>
-            <span className="text-2xl font-bold text-emerald-700 font-mono">{stats.sent}</span>
-          </div>
-
-          <div className="p-3 bg-white border border-red-200 rounded-xl shadow-xs">
-            <span className="text-xs font-semibold text-red-600 uppercase tracking-wider flex items-center gap-1.5 mb-1">
-              <AlertCircle className="w-3.5 h-3.5" />
-              Failed / Not Sent
-            </span>
-            <span className="text-2xl font-bold text-red-700 font-mono">{stats.failed}</span>
-          </div>
-
-          <div className="p-3 bg-white border border-slate-200 rounded-xl shadow-xs">
-            <span className="text-xs font-semibold text-slate-500 uppercase tracking-wider flex items-center gap-1.5 mb-1">
-              <Clock className="w-3.5 h-3.5 text-slate-400" />
-              Pending / In-Flight
-            </span>
-            <span className="text-2xl font-bold text-slate-600 font-mono">{stats.pending}</span>
-          </div>
-        </div>
+        <dl className="flex flex-wrap gap-x-8 gap-y-3 border-b border-slate-200 px-6 py-4">
+          {deliveryFilters.filter(({ id }) => id !== 'skipped' || stats.skipped > 0).map(({ id, label, color }) => (
+            <div key={id}>
+              <dt className="text-xs font-medium text-slate-600">{id === 'all' ? 'Total' : label}</dt>
+              <dd className={`text-xl font-semibold tabular-nums ${color}`}>{stats[id]}</dd>
+            </div>
+          ))}
+        </dl>
 
         {/* Search, Filter Tabs & Export Actions Bar */}
         <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 p-4 border-b border-slate-200 bg-white">
@@ -225,11 +188,13 @@ export function EmailDeliveryModal({
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search recipient, email, error..."
+                aria-label="Search the delivery log"
+                placeholder="Search recipient, email, error…"
                 className="w-full pl-9 pr-8 py-1.5 text-xs bg-slate-50 border border-slate-300 rounded-lg focus:bg-white focus:outline-none focus:ring-0 focus:border-slate-400"
               />
               {search && (
                 <button
+                  aria-label="Clear search"
                   onClick={() => setSearch('')}
                   className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 p-0.5"
                 >
@@ -238,48 +203,18 @@ export function EmailDeliveryModal({
               )}
             </div>
 
-            {/* Status Filter Tabs */}
-            <div className="flex items-center bg-slate-100 p-0.5 rounded-lg border border-slate-200 text-xs font-medium">
-              <button
-                onClick={() => setStatusFilter('all')}
-                className={`px-2.5 py-1 rounded-md transition-all ${
-                  statusFilter === 'all'
-                    ? 'bg-white text-slate-900 shadow-xs font-semibold'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                All ({stats.total})
-              </button>
-              <button
-                onClick={() => setStatusFilter('sent')}
-                className={`px-2.5 py-1 rounded-md transition-all ${
-                  statusFilter === 'sent'
-                    ? 'bg-white text-emerald-700 shadow-xs font-semibold'
-                    : 'text-slate-600 hover:text-emerald-600'
-                }`}
-              >
-                Sent ({stats.sent})
-              </button>
-              <button
-                onClick={() => setStatusFilter('failed')}
-                className={`px-2.5 py-1 rounded-md transition-all ${
-                  statusFilter === 'failed'
-                    ? 'bg-white text-red-700 shadow-xs font-semibold'
-                    : 'text-slate-600 hover:text-red-600'
-                }`}
-              >
-                Failed ({stats.failed})
-              </button>
-              <button
-                onClick={() => setStatusFilter('pending')}
-                className={`px-2.5 py-1 rounded-md transition-all ${
-                  statusFilter === 'pending'
-                    ? 'bg-white text-slate-900 shadow-xs font-semibold'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Pending ({stats.pending})
-              </button>
+            <div role="group" aria-label="Filter by delivery status" className="flex flex-wrap items-center gap-x-1 text-xs font-medium">
+              {deliveryFilters.filter(({ id }) => id !== 'skipped' || stats.skipped > 0 || statusFilter === id).map(({ id, label }) => (
+                <button
+                  key={id}
+                  type="button"
+                  aria-pressed={statusFilter === id}
+                  onClick={() => setStatusFilter(id)}
+                  className={`px-2 py-1 hover:text-slate-900 ${statusFilter === id ? 'font-semibold text-slate-900 underline underline-offset-4' : 'text-slate-600'}`}
+                >
+                  {label}
+                </button>
+              ))}
             </div>
           </div>
 
@@ -365,7 +300,7 @@ export function EmailDeliveryModal({
                       </span>
                     );
                   } else if (record.status === 'unconfirmed') {
-                    badge = <span className="text-xs font-semibold text-amber-700">Unknown</span>;
+                    badge = <span className="text-xs font-semibold text-amber-700">Unconfirmed</span>;
                   } else if (record.status === 'in_flight') {
                     badge = <span className="text-xs font-semibold text-blue-700">In flight</span>;
                   } else if (record.status === 'skipped') {
@@ -405,11 +340,15 @@ export function EmailDeliveryModal({
                         {record.status === 'sent' ? (
                           <span className="text-emerald-600 font-medium">Accepted by Gmail</span>
                         ) : record.error ? (
-                          <span className="text-red-600 font-medium break-words" title={record.error}>
+                          <span className={`font-medium break-words ${record.status === 'failed' ? 'text-red-700' : record.status === 'unconfirmed' ? 'text-amber-700' : 'text-slate-600'}`} title={record.error}>
                             {record.error}
                           </span>
                         ) : record.status === 'sending' ? (
-                          <span className="text-blue-600">Connecting to Gmail...</span>
+                          <span className="text-blue-600">Submitting to Gmail…</span>
+                        ) : record.status === 'in_flight' ? (
+                          <span className="text-blue-700">Another send is in progress</span>
+                        ) : record.status === 'skipped' ? (
+                          <span className="text-slate-500">Skipped</span>
                         ) : (
                           <span className="text-slate-400 italic">Waiting in queue</span>
                         )}

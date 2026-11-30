@@ -25,16 +25,23 @@ export async function getMailTarget(userId: string, id: string, email: string) {
   return target;
 }
 
+/** An older acceptance retained after a rejected resend has a non-null detail. */
+export async function isMailAttemptAccepted(userId: string, id: string, attempt: string) {
+  const [result] = await db.select({ id: certificates.id }).from(certificates)
+    .where(and(activeCertificate(userId, id), eq(certificates.mailAttemptId, attempt),
+      eq(certificates.mailStatus, 'accepted'), sql`${certificates.mailDetail} is null`)).limit(1);
+  return Boolean(result);
+}
+
 export function canClaimMail(target: { status: PersistedMailStatus; version: string | null }, resendVersion?: string) {
   if (resendVersion) return target.status === 'accepted' && target.version === resendVersion;
   return target.status === 'pending' || target.status === 'failed';
 }
 
-export async function claimMail(userId: string, id: string, email: string, resendVersion?: string) {
-  const attempt = randomUUID();
+export async function claimMail(userId: string, id: string, email: string, resendVersion?: string, attempt: string = randomUUID()) {
   const [result] = await db.update(certificates)
     .set({ mailStatus: 'sending', mailAttemptId: attempt, mailUpdatedAt: sql`now()`, mailDetail: null })
-    .where(and(mailTarget(userId, id, email), resendVersion
+    .where(and(mailTarget(userId, id, email), sql`${certificates.mailAttemptId} is distinct from ${attempt}::uuid`, resendVersion
       ? and(eq(certificates.mailStatus, 'accepted'), eq(certificates.mailAttemptId, resendVersion))
       : inArray(certificates.mailStatus, ['pending', 'failed'])))
     .returning({ attempt: certificates.mailAttemptId });
